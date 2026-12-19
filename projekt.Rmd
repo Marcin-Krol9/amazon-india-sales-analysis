@@ -370,9 +370,6 @@ dane_clean1 |>
 ## Kolejnym problemem jest rozrzut informacji z promotion.ids na kolumny B2B i fulfilled.by. Wynika to najprawdopodobniej z tego, że dane należące klasycznie do promotion.ids były oddzielone przecinkami (bo było ich kilka jednocześnie), a przez separację zostały wyrzucone do pozostałych kolumn. 
 
 ```{r}
-library(dplyr)
-library(stringr)
-
 dane_clean1 |>
   filter(!(B2B %in% c("False", "True")) ) |>
   select(promotion.ids, B2B, fulfilled.by)
@@ -469,6 +466,7 @@ dane_clean1 |> filter(Courier.Status == "Cancelled") |> select(Status, Courier.S
 # Analiza uporządkowanych danych
 
 ## Jaki wpływ na zamówienia mają promocje i kupony?
+
 ### Na początek zbadana zostanie zależność statusów zamówień oraz liczby dyskontów. 
 
 ```{r}
@@ -510,6 +508,8 @@ dane_wykres |> ggplot(aes(x = n_dyskontow, fill = status_grp)) +
   theme_minimal()
 ```
 
+### Największy udział anulowania zamówień występuje w grupie z 0 dyskontami (ok. 1/3 całości). W przypadku jednego dyskontu, prawie 100% jest In transit. Są to zamówienia główne z Amazonu, zamiast prywatnych sprzedawców (Merchant). W przypadku 2 i 3 dyskontów dominuje Delivered, a zwrotów jest kilka % - co odnosi się do sprzedawców prywatnych. Sama różnica między sprzedawcami zostanie rozwinięta w następnym przykładzie.
+
 ```{r}
 tab <- table(dane_wykres$n_dyskontow, dane_wykres$status_grp)
 
@@ -539,9 +539,30 @@ ggplot(res_df, aes(x = factor(n_dyskontow), y = status_grp, fill = std_res)) +
   ) +
   theme_minimal()
 ```
+
+### Mapa reszt standaryzowanych z testu chi-kwadrat potwierdza bardzo silne odstępstwa od niezależności między liczbą dyskontów a grupą statusów. Największe dodatnie odchylenia występują w najwyższej kategorii dyskontów (m.in. dla Delivered oraz Returned / Returning, przy silnie ujemnej reszcie dla In transit), podczas gdy w niższych kategoriach dominuje nadreprezentacja In transit i niedobór Delivered. Wyniki te należy jednak interpretować ostrożnie — prawdopodobnie odzwierciedlają one różnice w kanałach realizacji i raportowaniu (Amazon vs Merchant), a nie sam efekt liczby kuponów.
+
+## Ile jest zamówień w zależności od liczby dyskontów? 
+
+```{r}
+dane_wykres |> 
+  ggplot(aes(x = factor(n_dyskontow), fill = status_grp)) +
+  geom_bar(position = "stack") +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Liczba zamówień i ich statusy w zależności od liczby dyskontów",
+    x = "Liczba dyskontów",
+    y = "Liczba zamówień",
+    fill = "Grupa zamówień"
+  ) +
+  theme_minimal()
+```
+
+### Najwięcej zamówień jest przy 0 lub 1 dyskoncie. Warto odnotować, że nie  uwzględniając zamówień anulowanych (Cancelled), liczba zrealizowanych zamówień dla 0 i 3 dyskontów się prawie wyrównuje, a dla 0 nie jest również uwzględniana liczba zamówień zwróconych (Returned / Returning). Dla 2 dyskontów zamówień jest bardzo mało, zasadniczy margines na tle pozostałych słupków.
+
 ## Która forma wysyłek generuje najwięcej anulowań i ile na tym jest straty? 
 
-```{R}
+```{r}
 dane_wykres |> 
   ggplot(aes(x = Fulfilment, fill = status_grp)) +
   geom_bar(position = "fill") +
@@ -555,6 +576,8 @@ dane_wykres |>
 
 #Więcej anulowań i zwrotów jest przy wysyłkach przez sprzedawcę. Zbadana zostanie ilość strat.
 ```
+
+### Na raporcie uderza fakt, że zdecydowana większość (ok. 80%) zamówień w Amazon jest In transit, a statusy Delivered oraz Returned nie występują. Wynika to prawdopodobnie z różnic w raportowaniu statusów przez system Amazon względem sprzedawów zewnętrznych (Merchant), którzy aktualizują pełną ścieżkę dostawy. Z tego powodu nie można wnioskować, że wysyłki Amazon nie generują zwrotów, a jedynie porównywać odsetek anulowań.
   
 
 ```{r}
@@ -573,7 +596,10 @@ dane_wykres |>
     fill = "Status"
   ) +
   theme_minimal()
+
+# Straty liczone są z kolumny Amount, gdyż to w niej widnieją kwoty za zamówienia.
 ```
+### W przypadku wysyłki przez Amazon suma strat za anulowane zamówienia wyniosła ok. 3,7 mln rupii indyjskich (INR). Dla zewnętrznych sprzedawców strata za anulowane zamówienia wyniosła ok 3,2 mln INR, ale dochodzi również strata za zwroty, wynosząca mniej więcej 1,4 mln INR. Choć udział anulowań jest nieco wyższy po stronie Amazon, zewnętrzni sprzedawcy, uwzględniając zwroty, generują straty wynoszące ok. 4,6 mln INR. Na tę różnicę na korzyść Amazonu na pewno uwzględnia się różnica w raportowaniu statusów.
 
 ## Które stany odpowiadają za 80% przychodu (analiza Pareto)? 
 
@@ -597,9 +623,11 @@ stany_pareto <- dane_wykres |>
   mutate(udzial = laczna_kwota/sum(laczna_kwota),
   cum_pct = cumsum(udzial),
   segment_80 = if_else(lag(cum_pct, default = 0) <= 0.80, "Top 80%", "Pozostałe"))
-
+# Stany zostały uszeregowane w kolejności od największego udziału w całkowitej liczbie wydanych kwot. 
 stany_pareto |> filter(segment_80 == "Top 80%")
 ```
+
+### 11 stanów stanowi ponad 80% łącznej wartości sprzedaży, co może pomóc dostosować usługi i zoptymalizować logistykę wraz z marketingiem do tych rejonów (np. dostosowanie odpowiedniego budżetu na reklamy w tych stanach lub planowanie magazynów). 
 
 ## Czy w pozostałych stanach częściej dochodzi do problemów z dostawą?
 
@@ -613,8 +641,22 @@ dostawy_stany <- dane_wykres |>
     razem = rowSums(across(where(is.numeric))) - anulowania
   ) |>
   mutate(pct_anulowan = anulowania / razem) |>
+  left_join(stany_pareto |> select(state_clean, segment_80), by = "state_clean") |>
   arrange(desc(pct_anulowan)) |>
-  select(state_clean, anulowania, razem, pct_anulowan)
+  select(state_clean, segment_80, anulowania, razem, pct_anulowan)
 
 dostawy_stany
+
+# Szybkie porównanie Top 80% vs Pozostałe
+dostawy_stany |>
+  group_by(segment_80) |>
+  summarise(
+    anulowania = sum(anulowania, na.rm = TRUE),
+    razem = sum(razem, na.rm = TRUE),
+    pct_anulowan = anulowania / razem,
+    .groups = "drop"
+  )
+
 ```
+
+### Na najgorsze 21 stanów pod względem odsetka anulowanych zamówień, zaledwie 4 jest z top 80% generujących łączną wartość zamówień. Warto jednak zwrócić uwagę na fakt, że wiele z "pozostałych" stanów ma zaledwie kilka zamówień, szczególnie LAKSHADWEEP ma 4 zamówienia, z czego jedno anulowane, co przekłada się na rekordowe spośród wszystkich 25%. Sam sumaryczny odsetek anulowań zarówno spośród top 80% stanów jak i pozostałych wynosi ok. 14-15%, z niewiele gorszym wynikiem dla rzadszych stanów. Można zatem stwierdzić, że odsetek anulowań nie różni się znacząco w kraju.
