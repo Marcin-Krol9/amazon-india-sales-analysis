@@ -1,0 +1,620 @@
+---
+title: "Analiza Amazon Indie"
+author: "Marcin Król"
+date: "2026-12-04"
+output: html_document
+---
+
+```{r}
+library(tidyverse)
+library(stringr)
+library(dplyr)
+library(stringi)
+library(ggplot2)
+library(scales)
+```
+
+# Uporządkowanie danych 
+
+```{r}
+dane_amazon <- read.csv("data/Amazon_Sale_Report.csv")
+dane_amazon
+```
+## Widoczny jest problem z pierwszą kolumną index, która w niektórych wierszach wstawia dane z innych kolumn. Kolejną wadą jest niepotrzebna kolumna Unnamed..22.
+
+```{r}
+#Wyszukujemy wiersze z przecinkami - są to wiersze w które weszły dane z innych kolumn.
+zepsute_wiersze <- grepl(",", dane_amazon$index, fixed = TRUE)
+
+#Rozcinamy dane z zepsutych wierszy na inne kolumny poprzez przecinek
+rozciete <- str_split_fixed(dane_amazon$index[zepsute_wiersze], pattern = ",", 24)
+
+#Usuwamy potencjalne cudzysłowia i odstępy
+rozciete <- gsub('"', '', rozciete)
+
+#Aktualizujemy tabelę - pierwotnie zepsute wiersze zastępujemy naprawionymi
+dane_amazon[zepsute_wiersze, ] <- rozciete
+
+#Zamieniamy spowrotem w tabeli kolumny na prawidlowe typy danych
+dane_amazon <- type.convert(dane_amazon, as.is = TRUE)
+
+str(dane_amazon$index) #Kolumna index jest typu int, więc na pewno pozbyliśmy się niepotrzebnych danych tekstowych 
+
+#Zlikwidujemy jeszcze ostatnią kolumnę
+dane_amazon$Unnamed..22. <- NULL
+```
+
+## Stworzona zostanie kolumna amount_clean, do której będą wzięte wartości z kolumny Amount, bez wartości NA oraz w przypadku anulowania zamówienia wartość zamówienia będzie wynosiła 0.
+```{r}
+#Sprawdzimy występowanie wartości NA w zależności od statusu zamówienia.
+dane_amazon |>
+  filter(is.na(Amount)) |>
+  count(Status, sort = TRUE)
+```
+
+```{r}
+#Zaczynamy od nadania kwoty 0 dla anulowanych zamówień.
+dane_clean <- dane_amazon |>
+  mutate(amount_clean = ifelse(Status == "Cancelled", 0.00, Amount))
+
+dane_clean |>
+  filter(is.na(amount_clean)) |>
+  count(Status, sort = TRUE)
+```
+
+### Zostaje 229 wierszy z wartościami NA w zamówieniach nieanulowanych. Najlepszym sposobem będzie zastąpienie tej wartości medianą kwoty danego modelu przedmiotu (SKU), a jeśli w zbiorze nie będzie ceny dla danego SKU, to weźmiemy pod uwagę kategorię przedmiotu. Weźmy pod uwagę również liczbę przedmiotów (Qty).
+
+```{r}
+dane_clean1 <- dane_clean |>
+  mutate(amount_per_item = ifelse(!is.na(Qty) & Qty>0, amount_clean/Qty, 0)
+         ) |>
+  group_by(SKU) |>
+  mutate(med_sku = median(amount_per_item[amount_per_item > 0], na.rm = TRUE)
+  ) |> 
+  group_by(Category) |>
+  mutate(
+    med_cat = median(amount_per_item[amount_per_item > 0], na.rm = TRUE),
+    unit_price_imputed = case_when(
+      !is.na(amount_per_item) ~ amount_per_item,
+      !is.na(med_sku) & med_sku > 0 ~ med_sku,
+      !is.na(med_cat) & med_cat > 0 ~ med_cat,
+      TRUE ~ 0
+    ),
+    Amount_imputed = case_when(
+      Status == "Cancelled" ~ 0,
+      !is.na(amount_clean) ~ amount_clean,
+      !is.na(unit_price_imputed) & !is.na(Qty) & Qty > 0 ~ unit_price_imputed * Qty, TRUE ~ 0
+    )
+  ) |>
+  ungroup()
+
+dane_clean1 |>
+  filter(is.na(amount_per_item)) |>
+  count(Status, sort = TRUE)
+```
+
+### Na początek stworzono kolumnę amount_per_item, w której podzielono łączną kwotę przez liczbę zamówionych sztuk (Qty). Następnie pogrupowano zbiór danych na typ modelu, obliczono medianę dla odpowiednich modeli (gdzie nie uwzględniano kosztu 0). W celu uzupełnienia pogrupowano również względem kategorii zamówienia, gdzie również wzięto medianę pomijając wartości zerowe. Utworzono kolumnę unit_price_imputed z uzupełnionymi wartościami za jedną sztukę. Jeśli nie uzyskaliśmy jej za pomocą grupowania SKU i z amount_clean, wartość jest medianą dla kategorii. Na koniec mnożymy ją przez ilość (Qty) i uzyskujemy ostateczne ceny zamówień.
+
+## Zlokalizowane zostaną wartości NA
+```{r}
+dane_clean1 |>
+  summarise(across(everything(), ~ sum(is.na(.x))))
+```
+
+### Wartości NA znajdują się w ship.postal.code. W tabeli również jest przesunięcie danych i często zdarza się, że zamiast kodu pocztowego wpisana jest miejscowość, a kod pocztowy przeniesiony do kolumny ship.country
+
+```{r}
+dane_clean1 |>
+  filter(!grepl("[0-9]+", as.character(ship.postal.code)))
+```
+
+### Wartości z miejscowościami często zostały przesunięte w lewo lub prawo, przez co kody pocztowe rozjeżdzają się. Stworzona zostanie nowa kolumna z wartościami liczbowymi z kilku kolumn w pobliżu kolumny ship.postal.code.
+
+```{r}
+dane_clean1 <- dane_clean1 |> 
+  mutate(postal_code = case_when(
+      grepl("^[0-9]{6}(\\.[0-9])?$", as.character(ship.postal.code)) ~ ship.postal.code,
+      grepl("^[0-9]{6}(\\.[0-9])?$", as.character(ship.country)) ~ ship.country,
+      grepl("^[0-9]{6}(\\.[0-9])?$", as.character(promotion.ids)) ~ promotion.ids,
+      grepl("^[0-9]{6}(\\.[0-9])?$", as.character(B2B)) ~ B2B,
+      TRUE ~ NA
+    )) 
+
+dane_clean1 |>
+    filter(!grepl("[0-9]+", as.character(postal_code)))
+```
+
+### Pozostałe wartości NA znajdują w wierszach, gdzie nie ma żadnych danych o miejscu. Kody pocztowe zostaną jeszcze ujendolicone do formatu bez cyfr po kropce.
+
+```{r}
+dane_clean1 |>
+  filter(grepl("\\.[1-9]", as.character(postal_code))) 
+#Brak kodów pocztowych z cyfrą inną niż 0 po kropce.
+
+dane_clean1 <- dane_clean1 |>
+  mutate(postal_code_clean = as.integer(postal_code))
+```
+### Kolejnym krokiem będzie uporządkowanie nazw miast i stanów.
+
+```{r}
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    state_clean = case_when(      
+      ship.postal.code == postal_code ~ ship.state,
+      promotion.ids    == postal_code ~ ship.country,
+      ship.country     == postal_code ~ ship.postal.code,
+      B2B              == postal_code ~ promotion.ids,
+      TRUE ~ NA))
+
+dane_clean1 |>
+  filter(is.na(ship.city), is.na(state_clean)) |>
+  count(Status, sort = TRUE)
+```
+
+### Miasta mamy uporządkowane wraz ze stanami. Zobaczmy na literówki.
+
+```{r}
+dane_clean1 |> count(state_clean)
+
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    state_clean = toupper(trimws(as.character(state_clean))),
+    ship.city = toupper(trimws(as.character(ship.city))),
+  ) #Duże litery w każdej wartości zmiennych
+```
+
+```{r}
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    ship.city   = if_else(state_clean == "KANNUR", "KANNUR", ship.city, missing = ship.city),
+    state_clean = if_else(state_clean == "KANNUR", "KERALA", state_clean, missing = state_clean)
+  )
+#Jedna pomyłka - miasto jako stan.
+```
+
+```{r}
+dane_clean1 |> count(ship.city)
+
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    state_clean = case_when(
+      is.na(state_clean) ~ NA_character_,
+      state_clean %in% c("AR", "APO", "NL", "PB", "RJ") ~ NA_character_,   
+      state_clean == "ORISSA" ~ "ODISHA", 
+      state_clean == "CHANDIGARH" ~ "CHHATTISGARH", 
+      state_clean == "PONDICHERRY" ~ "PUDUCHERRY", 
+      state_clean == "PUNJAB/MOHALI/ZIRAKPUR" ~ "PUNJAB", 
+      state_clean %in% c("RAJSHTHAN", "RAJSTHAN") ~ "RAJASTHAN", 
+      TRUE ~ state_clean
+    )
+  ) #poprawki w literówkach w stanach.
+```
+
+## Miast jest bardzo dużo i ciężko będzie uporządkować je wszystkie ręcznie. Sprawdzone będą te z podejrzanymi nazwami, tzn takimi, w których nie ma jedynie wielkich liter oraz/lub występują cyfry.
+
+```{r}
+# Indeksy i podgląd pierwszych podejrzanych wartości w city_clean
+idx_podejrzane <- which(
+  is.na(dane_clean1$ship.city) |
+    !str_detect(dane_clean1$ship.city, "^[A-Z ]+$")
+)
+
+length(idx_podejrzane)
+dane_clean1 |>
+  slice(idx_podejrzane) |>
+  count(ship.city, sort = TRUE) |>
+  print(n = 500) #986 podejrzanych nazw
+```
+
+```{r}
+# Literówki i skróty (klucze po ujednoliceniu ASCII/UPPER/SQUISH)
+city_map <- c(
+  "BANGALORE" = "BENGALURU",
+  "BANGALORE CITY" = "BENGALURU",
+  "GURGAON" = "GURUGRAM",
+  "DOMBIWALI" = "DOMBIVLI",
+  "DOMBIVALI" = "DOMBIVLI",
+  "DOMBIVALI WEST" = "DOMBIVLI",
+  "DOMBIVALI WEST TAL: KALYAN DIST: THANE" = "DOMBIVLI",
+  "BHAYANDAR" = "BHAYANDER",
+  "NALASORAPRA" = "NALLASOPARA",
+  "NALLA-SOPARA" = "NALLASOPARA",
+  "PIMPRI-CHICHWAD" = "PIMPRI-CHINCHWAD",
+  "PIMPRI CHINCHWAD PUNE" = "PUNE",
+  "CHINCHWAD-PUNE" = "PUNE",
+  "KONDHWA KHURD 48 .PUNE" = "PUNE",
+  "TALEGAON DABHADE PUNE" = "PUNE",
+  "KOTTAYAMKOTTAYAM" = "KOTTAYAM",
+  "N.DELHI" = "NEW DELHI",
+  "NEW-DELHI" = "NEW DELHI",
+  "SOUTH-WEST DELHI" = "NEW DELHI",
+  "NEW TOWN - KOLKATA" = "KOLKATA",
+  "NEW TOWN/ KOLKATA" = "KOLKATA",
+  "RAJARHAT NEW TOWN ACTION AREA 3" = "KOLKATA",
+  "KOLKATA SOUTH 24 PARAGANA" = "NORTH 24 PARGANAS",
+  ". - N 24 PARGANAS" = "NORTH 24 PARGANAS",
+  "THANE - MUMBAI" = "MUMBAI",
+  "THANE. MUMBRA" = "THANE",
+  "ULHASNAGAR.MUMBAI" = "MUMBAI",
+  "FORT" = "MUMBAI",
+  "KAKKANADU.ERNAKULAM" = "ERNAKULAM",
+  "ALUVA / ERNAKULAM" = "ERNAKULAM",
+  "SOUTH CHITTOR ERANAKULAM" = "ERNAKULAM",
+  "GACHIBOWLI / HYDERABAD" = "HYDERABAD",
+  "PONNERI. CHENNAI" = "CHENNAI",
+  "MADUVANKARAI/CHENNAI" = "CHENNAI",
+  "SARAVANAMPATTICOIMBATORE" = "COIMBATORE",
+  "GR. NOIDA" = "GREATER NOIDA",
+  "NOIDA EXTENSION" = "NOIDA",
+  "SRINAGAR /SRINAGAR" = "SRINAGAR",
+  "7BARASAT" = "BARASAT",
+  "BARASAT - I" = "BARASAT",
+  "PRAYAGRAJ" = "ALLAHABAD",
+  "LUCKNOW" = "LUCKNOW"
+)
+
+major_cities_regex <- str_c(
+  "\\b(",
+  "MUMBAI|BENGALURU|BANGALORE|CHENNAI|KOLKATA|HYDERABAD|PUNE|",
+  "NEW DELHI|DELHI|NOIDA|GURUGRAM|GURGAON|AHMEDABAD|JAIPUR|KOCHI|",
+  "ERNAKULAM|NAGPUR|INDORE",
+  ")\\b"
+)
+
+# Wzorce adresowe/śmieciowe (bez samotnego \\s* na końcu, żeby nie ucinać nazw)
+junk_pattern <- str_c(
+  "^(",
+  "PLOT NO\\b|PHONE\\b|PH\\s*NO|GST NO|NO\\.1\\b|NEAR\\b|OPP\\b|",
+  "SECTOR\\s*-?\\s*\\d|NS RD\\b|R\\.C\\. TECHNICAL|POKHARAN ROAD|",
+  "CIP HOSPITAL|BRG SHANGRI-LA|MEMARI; MAHESHPUR|116 B\\.|147/19 B|",
+  "53MILES|6TH MILE|1$|NA$",
+  ")"
+)
+
+# Wprowadzamy nową kolumnę city_clean
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    city_clean = ship.city |>
+      as.character() |>
+      stri_trans_general("Latin-ASCII") |> # Zmieniamy znaki na łacińskie
+      str_to_upper() |>
+      str_squish() |>
+      # Śmieci po telefonie / uwagach kurierskich / nawiasach
+      str_remove("\\b(PHONE|PH\\s*NO|PH:|GST\\s*NO|AFTER\\s+\\d|NO\\s+NEED\\s+TO\\s+CALL).*$") |>
+      str_remove("[(\\[{].*$") |>
+      # 6-cyfrowe kody PIN (ze spacją lub bez)
+      str_remove_all("[-–]?\\b\\d{3}\\s*\\d{3}\\b") |>
+      # Typowe przedrostki i przyrostki (z zachowaniem 24 PARGANAS)
+      str_remove("^(DIST\\s*-?\\s*|TEH\\.\\s*)") |>
+      str_remove("\\b(H\\.O|P\\.O|DISTT\\..*)$") |>
+      # Kierunki na końcu
+      str_remove("\\s*-?\\s*\\(?\\b(W|WEST|E|EAST|N|S)\\b\\)?\\s*$") |>
+      # Drobne mapowania z listy
+      str_replace("^FORT\\.\\s*MUMBAI$", "MUMBAI") |>
+      str_replace("^URGADUR\\.\\s*", "") |>
+      str_replace("^PERUMBAIKAD\\s*-\\s*", "KOTTAYAM") |>
+      str_replace("^BHATKAL-UTTARA KANNADA$", "UTTARA KANNADA") |>
+      # Końcowe numery stref / prefiksy urzędowe / interpunkcja
+      str_remove("\\s*[-–]?\\s*\\d{1,5}\\s*$") |>
+      str_remove("(?<=[A-Z])\\d{2,6}$") |>
+      str_remove("^(\\s*[.,-]+\\s*)+") |>
+      str_remove("^(DIST\\.?|DSTR|TEH\\.?|TEHSIL|TAL\\.?|TALUKA|TQ|RICT:?|CITY\\s*&\\s*MANDAL|CITY\\s*-|AT\\s+AND\\s+POST|POST|P\\.?\\s*O\\.?|P\\.\\s*S\\.)\\s*[-–:]?\\s*") |>
+      str_replace_all("[:;'\"]", " ") |>
+      str_remove("\\s*[-–/.,]+\\s*$") |>
+      str_squish(),
+    # Wyciągnięcie dużego miasta z wpisów typu "dzielnica / miasto"
+    city_clean = case_when(
+      city_clean %in% names(city_map) ~ unname(city_map[city_clean]),
+      str_detect(city_clean, major_cities_regex) &
+        str_detect(city_clean, "[/\\\\-]|DIST|TAL|TEH|SECTOR|PHASE|LAYOUT|NAGAR|ROAD|VILLAGE") ~
+        str_extract(city_clean, major_cities_regex),
+      TRUE ~ city_clean
+    ),
+    # Bezpieczne mapowanie (nie nadpisuje reszty wartości na NA)
+    city_clean = dplyr::coalesce(unname(city_map[city_clean]), city_clean),
+    # Wyzerowanie ewidentnych śmieci
+    city_clean = if_else(
+      is.na(city_clean) |
+        city_clean == "" |
+        str_detect(city_clean, junk_pattern) |
+        nchar(city_clean) < 2,
+      NA_character_,
+      city_clean
+    )
+  )
+
+# 2. Indeksy i podgląd podejrzanych wartości po czyszczeniu
+idx_podejrzane <- which(
+  is.na(dane_clean1$city_clean) |
+    !str_detect(dane_clean1$city_clean, "^[A-Z0-9 -]+$")
+)
+
+length(idx_podejrzane)
+dane_clean1 |>
+  slice(idx_podejrzane) |>
+  count(city_clean, sort = TRUE) |>
+  print(n = 500)
+
+dane_clean1 |>
+  count(city_clean, sort = TRUE) |>
+  print(n = 30) #161 podejrzanych (poprawa o ok 83%)
+```
+
+### Liczba podejrzanych nazw miast jest znacznie mniejsza. Poprawione zostaną pozostałe literówki.
+
+```{r}
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    city_clean = case_when(
+      city_clean == "लखनऊ" ~ "LUCKNOW",
+      city_clean == "RT BLAIR / SOUTH ANDAMAN" ~ "PORT BLAIR",
+      city_clean == "NNERI. CHENNAI" ~ "CHENNAI",
+      city_clean == "PIMPRI CHINCHWAD" ~ "PIMPRI-CHINCHWAD",
+      str_detect(city_clean, "AMAZON PLCC") ~ NA_character_,
+      TRUE ~ city_clean
+    )
+  )
+
+
+length(idx_podejrzane)
+dane_clean1 |>
+  slice(idx_podejrzane) |>
+  count(city_clean, sort = TRUE) |>
+  print(n = 500)
+
+dane_clean1 |>
+  count(city_clean, sort = TRUE) |>
+  print(n = 30)
+```
+
+## Kolejnym problemem jest rozrzut informacji z promotion.ids na kolumny B2B i fulfilled.by. Wynika to najprawdopodobniej z tego, że dane należące klasycznie do promotion.ids były oddzielone przecinkami (bo było ich kilka jednocześnie), a przez separację zostały wyrzucone do pozostałych kolumn. 
+
+```{r}
+library(dplyr)
+library(stringr)
+
+dane_clean1 |>
+  filter(!(B2B %in% c("False", "True")) ) |>
+  select(promotion.ids, B2B, fulfilled.by)
+
+dane_clean1 |>
+  filter(B2B == postal_code)|>
+  select(ship.postal.code, ship.country, promotion.ids, B2B, fulfilled.by)
+
+
+dane_clean1 <- dane_clean1 |> 
+  mutate(country_clean = "IN",
+  promotion_clean = case_when(
+    B2B == "IN" ~ fulfilled.by,
+    TRUE ~ NA
+    ),
+    p1 = case_when(
+    nchar(as.character(promotion.ids)) > 30 ~promotion.ids,
+    TRUE ~ NA
+    ),
+    p2 = case_when(
+    nchar(as.character(B2B)) > 30 ~B2B,
+    TRUE ~ NA
+    ),
+    p3 = case_when(
+    nchar(as.character(fulfilled.by)) > 30 ~fulfilled.by,
+    TRUE ~ NA
+    ),
+  promotion_clean = apply(cbind(p1, p2, p3), 1, function(x) {
+      x <- unique(na.omit(x))
+      if (length(x) == 0) NA_character_ else paste(x, collapse = ", ")
+    })
+  ) 
+```
+
+### Pozostaje posprzątać w B2B i fulfilled.by.
+
+```{r}
+dane_clean1 |>
+  filter(nchar(as.character(fulfilled.by)) <30) |> count(fulfilled.by)
+```
+
+### Znaleziono tutaj brakujące wartośći False oraz True z B2B oraz kupony z promotion.ids. Zostaną one uwzględnione w dalszym sprzątaniu danych.
+
+```{r}
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    b2b_clean = case_when(
+      str_to_upper(str_trim(as.character(B2B))) == "TRUE"  ~ TRUE,
+      str_to_upper(str_trim(as.character(B2B))) == "FALSE" ~ FALSE,
+      str_to_upper(str_trim(as.character(fulfilled.by))) == "TRUE"  ~ TRUE,
+      str_to_upper(str_trim(as.character(fulfilled.by))) == "FALSE" ~ FALSE,
+      TRUE ~ NA
+    ),
+    ma_promocje = !is.na(promotion_clean) |
+      str_detect(coalesce(as.character(fulfilled.by), ""), "Coupon|VPC-")
+  )
+
+
+dane_clean1 <- dane_clean1 |>
+  mutate(
+    fulfilled_clean = case_when(
+      str_squish(as.character(fulfilled.by)) == "Easy Ship" ~ "Easy Ship",
+      TRUE ~ NA_character_
+    )
+  )
+```
+
+### Na koniec pozostaje uporządkowanie danych o przesyłkach. Widać, że w kolumnie ze statusem kuriera występują puste pola. 
+
+```{r}
+dane_clean1 |> count(Status) #Wszystko ok, ładnie opisane.
+
+dane_clean1 |> count(Courier.Status) #Aż 6872 brakujących wartości.
+
+dane_clean1 <- dane_clean1 |>
+  mutate(Courier.Status = ifelse(Status == "Cancelled", "Delivery Cancelled",
+                                 Courier.Status)) 
+#Teraz brakujących wartości jest 11.
+
+dane_clean1 |> filter(Courier.Status == "") |> select(Status, Courier.Status)
+
+dane_clean1 <- dane_clean1 |>
+  mutate(Courier.Status = ifelse(Status == "Shipped - Delivered to Buyer", "Delivered",
+                                 Courier.Status)) |>   mutate(Courier.Status = ifelse(Status == "Shipped - Returned to Seller", "Delivered",
+                                 Courier.Status))
+
+#Kurier może nie dostarczyć przesyłki, nawet jeśli zamówienie nie zostało anulowane. Warto to rozróżnić.
+  
+dane_clean1 |> filter(Courier.Status == "Cancelled") |> select(Status, Courier.Status) #Nieodebranie paczki przez kuriera będzie generowało straty dla firmy.
+```
+
+### Dane zostały uporządkowane. Dokonana zostanie ich analiza.
+
+# Analiza uporządkowanych danych
+
+## Jaki wpływ na zamówienia mają promocje i kupony?
+### Na początek zbadana zostanie zależność statusów zamówień oraz liczby dyskontów. 
+
+```{r}
+dane_clean1 |> count(Status)
+czy_niepuste <- function(x) {
+  !is.na(x) & str_trim(as.character(x)) != "" & str_to_upper(str_trim(as.character(x))) != "NA"
+}
+
+dane_wykres <- dane_clean1 |>
+  mutate(
+status_grp = case_when(
+      Status == "Shipped - Delivered to Buyer" ~ "Delivered",
+      Status == "Cancelled"                    ~ "Cancelled",
+      Status %in% c("Shipped - Returned to Seller",
+                    "Shipped - Returning to Seller") ~ "Returned / Returning",
+      Status %in% c("Pending",
+                    "Pending - Waiting for Pick Up") ~ "Pending",
+      Status %in% c("Shipped - Damaged",
+                    "Shipped - Lost in Transit",
+                    "Shipped - Rejected by Buyer") ~ "Exception",
+      Status %in% c("Shipped",
+                    "Shipped - Picked Up",
+                    "Shipped - Out for Delivery",
+                    "Shipping") ~ "In transit",
+      TRUE ~ "Other / NA"
+    ),
+    n_dyskontow = as.integer(czy_niepuste(p1)) +
+                  as.integer(czy_niepuste(p2)) +
+                  as.integer(czy_niepuste(p3))
+    
+  )
+dane_wykres |> ggplot(aes(x = n_dyskontow, fill = status_grp)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title = "Struktura statusów zamówień w zależności od liczby dyskontów",
+       x = "Liczba dyskontów",
+       y = "Udział zamówień",
+       fill = "Grupa zamówień") +
+  theme_minimal()
+```
+
+```{r}
+tab <- table(dane_wykres$n_dyskontow, dane_wykres$status_grp)
+
+# Test chi-kwadrat i Cramer's V
+chi <- chisq.test(tab)
+n_obs <- sum(tab)
+k_min <- min(nrow(tab), ncol(tab)) - 1
+cramers_v <- sqrt(chi$statistic / (n_obs * k_min))
+
+chi$p.value
+cramers_v
+
+res_df <- as.data.frame(chi$stdres, responseName = "std_res") |>
+  rename(n_dyskontow = Var1, status_grp = Var2)
+
+ggplot(res_df, aes(x = factor(n_dyskontow), y = status_grp, fill = std_res)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(std_res, 1)), size = 3.5) +
+  scale_fill_gradient2(
+    low = "#2b83ba", mid = "white", high = "#d7191c",
+    midpoint = 0, name = "Reszta\nstandaryz."
+  ) +
+  labs(
+    title = "Mapa zależności liczby dyskontów i statusu zamówienia",
+    x = "Liczba dyskontów",
+    y = "Grupa statusów"
+  ) +
+  theme_minimal()
+```
+## Która forma wysyłek generuje najwięcej anulowań i ile na tym jest straty? 
+
+```{R}
+dane_wykres |> 
+  ggplot(aes(x = Fulfilment, fill = status_grp)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title = "Status zamówienia w zależności od rodzaju wysyłki",
+       x = "Rodzaj wysyłki",
+       y = "Status zamówienia",
+       fill = "Grupa zamówień"
+       ) +
+         theme_minimal()
+
+#Więcej anulowań i zwrotów jest przy wysyłkach przez sprzedawcę. Zbadana zostanie ilość strat.
+```
+  
+
+```{r}
+dane_wykres |>
+  filter(status_grp %in% c("Returned / Returning", "Cancelled")) |>
+  mutate(amount_num = suppressWarnings(as.numeric(Amount))) |>
+  group_by(Fulfilment, status_grp) |>
+  summarise(strata_suma = sum(amount_num, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = Fulfilment, y = strata_suma, fill = status_grp)) +
+  geom_col(position = "dodge") + 
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Szacowana strata wg kanału wysyłki i statusu",
+    x = "Kanał wysyłki",
+    y = "Suma kwoty zamówień",
+    fill = "Status"
+  ) +
+  theme_minimal()
+```
+
+## Które stany odpowiadają za 80% przychodu (analiza Pareto)? 
+
+```{r}
+dane_wykres |> 
+  filter(!is.na(city_clean)) |>
+  add_count(city_clean, name = "n_miasta") |>
+  mutate(city_clean = case_when(
+    n_miasta>15 ~ city_clean,
+    n_miasta<=15 ~ "MISCELLANEOUS",
+    TRUE ~ NA_character_
+  )) |> count(city_clean)
+```
+
+```{r}
+stany_pareto <- dane_wykres |> 
+  mutate(amount_num = suppressWarnings(as.numeric(amount_clean))) |>
+  group_by(state_clean) |>
+  summarise(laczna_kwota = sum(amount_num, na.rm = TRUE)) |>
+  arrange(desc(laczna_kwota)) |>
+  mutate(udzial = laczna_kwota/sum(laczna_kwota),
+  cum_pct = cumsum(udzial),
+  segment_80 = if_else(lag(cum_pct, default = 0) <= 0.80, "Top 80%", "Pozostałe"))
+
+stany_pareto |> filter(segment_80 == "Top 80%")
+```
+
+## Czy w pozostałych stanach częściej dochodzi do problemów z dostawą?
+
+```{r}
+dostawy_stany <- dane_wykres |>
+  filter(is.na(state_clean) == FALSE) |>
+  count(state_clean, Courier.Status, name = "laczna_liczba_zamowien") |> 
+  pivot_wider(names_from = Courier.Status, values_from = laczna_liczba_zamowien, values_fill = 0) |>
+  mutate(
+    anulowania = Cancelled + `Delivery Cancelled`,
+    razem = rowSums(across(where(is.numeric))) - anulowania
+  ) |>
+  mutate(pct_anulowan = anulowania / razem) |>
+  arrange(desc(pct_anulowan)) |>
+  select(state_clean, anulowania, razem, pct_anulowan)
+
+dostawy_stany
+```
