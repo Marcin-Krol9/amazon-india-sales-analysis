@@ -1,26 +1,35 @@
 ---
-title: "Analiza Amazon Indie"
+title: "Analiza Amazon India"
 author: "Marcin Król"
 date: "2026-12-04"
-output: html_document
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: hide
 ---
 
 ```{r}
 library(tidyverse)
-library(stringr)
-library(dplyr)
 library(stringi)
 library(ggplot2)
 library(scales)
 ```
 
-# Uporządkowanie danych 
+```{r}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, echo = TRUE)
+```
+
+# Czyszczenie danych 
+
+## Wczytanie danych i naprawa uszkodzonych kolumn
 
 ```{r}
 dane_amazon <- read.csv("data/Amazon_Sale_Report.csv")
-dane_amazon
+head(dane_amazon)
 ```
-## Widoczny jest problem z pierwszą kolumną index, która w niektórych wierszach wstawia dane z innych kolumn. Kolejną wadą jest niepotrzebna kolumna Unnamed..22.
+Widoczny jest problem z pierwszą kolumną index, która w niektórych wierszach wstawia dane z innych kolumn. Kolejną wadą jest niepotrzebna kolumna Unnamed..22.
 
 ```{r}
 #Wyszukujemy wiersze z przecinkami - są to wiersze w które weszły dane z innych kolumn.
@@ -35,7 +44,7 @@ rozciete <- gsub('"', '', rozciete)
 #Aktualizujemy tabelę - pierwotnie zepsute wiersze zastępujemy naprawionymi
 dane_amazon[zepsute_wiersze, ] <- rozciete
 
-#Zamieniamy spowrotem w tabeli kolumny na prawidlowe typy danych
+#Zamieniamy z powrotem w tabeli kolumny na prawidłowe typy danych
 dane_amazon <- type.convert(dane_amazon, as.is = TRUE)
 
 str(dane_amazon$index) #Kolumna index jest typu int, więc na pewno pozbyliśmy się niepotrzebnych danych tekstowych 
@@ -44,7 +53,9 @@ str(dane_amazon$index) #Kolumna index jest typu int, więc na pewno pozbyliśmy 
 dane_amazon$Unnamed..22. <- NULL
 ```
 
-## Stworzona zostanie kolumna amount_clean, do której będą wzięte wartości z kolumny Amount, bez wartości NA oraz w przypadku anulowania zamówienia wartość zamówienia będzie wynosiła 0.
+## Brakujące kwoty i imputacja
+
+Stworzona zostanie kolumna amount_clean, do której będą wzięte wartości z kolumny Amount, bez wartości NA oraz w przypadku anulowania zamówienia wartość zamówienia będzie wynosiła 0.
 ```{r}
 #Sprawdzimy występowanie wartości NA w zależności od statusu zamówienia.
 dane_amazon |>
@@ -62,53 +73,121 @@ dane_clean |>
   count(Status, sort = TRUE)
 ```
 
-### Zostaje 229 wierszy z wartościami NA w zamówieniach nieanulowanych. Najlepszym sposobem będzie zastąpienie tej wartości medianą kwoty danego modelu przedmiotu (SKU), a jeśli w zbiorze nie będzie ceny dla danego SKU, to weźmiemy pod uwagę kategorię przedmiotu. Weźmy pod uwagę również liczbę przedmiotów (Qty).
+ Zostaje 229 wierszy z wartościami NA w zamówieniach nieanulowanych. Najlepszym sposobem będzie zastąpienie tej wartości medianą kwoty danego modelu przedmiotu (SKU), a jeśli w zbiorze nie będzie ceny dla danego SKU, to weźmiemy pod uwagę kategorię przedmiotu. Weźmy pod uwagę również liczbę przedmiotów (Qty).
 
+ Najpierw wyznaczono cenę jednostkową (amount_per_item), dzieląc kwotę zamówienia przez liczbę sztuk (Qty). Liczono ją tylko dla zamówień, w których znana jest zarówno kwota, jak i ilość; w pozostałych przypadkach wartość pozostaje brakiem danych (NA), żeby nie zaniżać mediany zerami. Następnie dla każdego modelu (SKU) obliczono medianę ceny jednostkowej, a dla każdej kategorii medianę zapasową. Kolumna unit_price_imputed przyjmuje cenę z samego zamówienia, a gdy jej brak, medianę SKU, a w ostateczności medianę kategorii. Pomnożenie jej przez ilość (Qty) daje kwotę zamówienia. Gdy Qty wynosi 0 lub jest brakiem danych, przyjęto 1 sztukę. Powstały dwie kolumny: Amount_imputed (przychód zrealizowany, anulowane zamówienia mają 0) oraz Amount_potential (wartość potencjalna, używana później do liczenia strat).
 ```{r}
 dane_clean1 <- dane_clean |>
-  mutate(amount_per_item = ifelse(!is.na(Qty) & Qty>0, amount_clean/Qty, 0)
-         ) |>
-  group_by(SKU) |>
-  mutate(med_sku = median(amount_per_item[amount_per_item > 0], na.rm = TRUE)
-  ) |> 
-  group_by(Category) |>
+  # Obserwowana cena jednostkowa: tylko tam, gdzie znamy kwotę i ilość, w pozostałych NA
   mutate(
-    med_cat = median(amount_per_item[amount_per_item > 0], na.rm = TRUE),
-    unit_price_imputed = case_when(
-      !is.na(amount_per_item) ~ amount_per_item,
-      !is.na(med_sku) & med_sku > 0 ~ med_sku,
-      !is.na(med_cat) & med_cat > 0 ~ med_cat,
-      TRUE ~ 0
-    ),
-    Amount_imputed = case_when(
-      Status == "Cancelled" ~ 0,
-      !is.na(amount_clean) ~ amount_clean,
-      !is.na(unit_price_imputed) & !is.na(Qty) & Qty > 0 ~ unit_price_imputed * Qty, TRUE ~ 0
+    amount_per_item = if_else(
+      !is.na(Amount) & Amount > 0 & !is.na(Qty) & Qty > 0,
+      Amount / Qty,
+      NA_real_
     )
   ) |>
-  ungroup()
+  # Mediana ceny jednostkowej dla SKU
+  group_by(SKU) |>
+  mutate(med_sku = median(amount_per_item, na.rm = TRUE)) |>
+  ungroup() |>
+  # Mediana ceny jednostkowej dla kategorii (zapasowa)
+  group_by(Category) |>
+  mutate(med_cat = median(amount_per_item, na.rm = TRUE)) |>
+  ungroup() |>
+  mutate(
+    # Kolejność: cena z zamówienia, potem mediana SKU, potem mediana kategorii
+    unit_price_imputed = coalesce(amount_per_item, med_sku, med_cat),
+    # Dla Qty = 0 lub NA zakładamy 1 sztukę (dotyczy głównie anulowanych)
+    qty_eff = if_else(!is.na(Qty) & Qty > 0, Qty, 1),
+    # Przychód zrealizowany: anulowane = 0
+    Amount_imputed = case_when(
+      Status == "Cancelled" ~ 0,
+      !is.na(Amount)       ~ Amount,
+      TRUE                 ~ unit_price_imputed * qty_eff
+    ),
+    # Wartość potencjalna (do liczenia strat z anulowań i zwrotów)
+    Amount_potential = if_else(
+      !is.na(Amount) & Amount > 0,
+      Amount,
+      unit_price_imputed * qty_eff
+    )
+  )
 
+# Kontrola: ile wierszy nadal bez ceny
 dane_clean1 |>
-  filter(is.na(amount_per_item)) |>
-  count(Status, sort = TRUE)
+  summarise(
+    brak_ceny_jednostkowej = sum(is.na(unit_price_imputed)),
+    brak_amount_imputed    = sum(is.na(Amount_imputed)),
+    brak_amount_potential  = sum(is.na(Amount_potential))
+  )
 ```
 
-### Na początek stworzono kolumnę amount_per_item, w której podzielono łączną kwotę przez liczbę zamówionych sztuk (Qty). Następnie pogrupowano zbiór danych na typ modelu, obliczono medianę dla odpowiednich modeli (gdzie nie uwzględniano kosztu 0). W celu uzupełnienia pogrupowano również względem kategorii zamówienia, gdzie również wzięto medianę pomijając wartości zerowe. Utworzono kolumnę unit_price_imputed z uzupełnionymi wartościami za jedną sztukę. Jeśli nie uzyskaliśmy jej za pomocą grupowania SKU i z amount_clean, wartość jest medianą dla kategorii. Na koniec mnożymy ją przez ilość (Qty) i uzyskujemy ostateczne ceny zamówień.
+```{r}
+# Mediany kwoty zamówienia liczone tylko z anulowanych zamówień ze znaną kwotą
+anulowane_znane <- dane_clean1 |>
+  filter(Status == "Cancelled", !is.na(Amount), Amount > 0)
 
-## Zlokalizowane zostaną wartości NA
+med_canc_sku <- anulowane_znane |>
+  group_by(SKU) |>
+  summarise(med_canc_sku = median(Amount), n_sku = n(), .groups = "drop")
+
+med_canc_cat <- anulowane_znane |>
+  group_by(Category) |>
+  summarise(med_canc_cat = median(Amount), .groups = "drop")
+
+med_canc_all <- median(anulowane_znane$Amount)
+
+dane_clean1 <- dane_clean1 |>
+  left_join(med_canc_sku, by = "SKU") |>
+  left_join(med_canc_cat, by = "Category") |>
+  mutate(
+    # Flaga: czy kwota anulowanego zamówienia jest szacowana
+    amount_estimated = Status == "Cancelled" & (is.na(Amount) | Amount <= 0),
+    Amount_potential = case_when(
+      # Anulowane z brakiem kwoty: mediana anulowanych (SKU, potem kategoria, potem ogół)
+      amount_estimated ~ coalesce(
+        if_else(n_sku >= 5, med_canc_sku, NA_real_),
+        med_canc_cat,
+        med_canc_all
+      ),
+      # Pozostałe zamówienia: kwota z danych lub imputacja jak wcześniej
+      !is.na(Amount) & Amount > 0 ~ Amount,
+      TRUE ~ unit_price_imputed * qty_eff
+    )
+  ) |>
+  select(-med_canc_sku, -n_sku, -med_canc_cat)
+
+# Kontrola
+dane_clean1 |>
+  filter(Status == "Cancelled") |>
+  summarise(
+    n = n(),
+    szacowane = sum(amount_estimated),
+    udzial_szacowanych = mean(amount_estimated),
+    strata_znana = sum(Amount_potential[!amount_estimated]),
+    strata_szacowana = sum(Amount_potential[amount_estimated]),
+    strata_razem = sum(Amount_potential)
+  )
+```
+ Około 41% anulowanych zamówień nie ma zapisanej kwoty, więc liczenie strat wyłącznie ze znanych wartości dawałoby jedynie dolne ograniczenie. Dla tych zamówień oszacowano kwotę medianą kwot anulowanych zamówień ze znaną kwotą: najpierw w obrębie SKU (gdy jest co najmniej 5 takich obserwacji), potem kategorii, a na końcu dla całego zbioru. Kolumna amount_estimated oznacza zamówienia z kwotą szacowaną, dzięki czemu można pokazać stratę rozbitą na część znaną i szacowaną. Założenie: anulowane zamówienie bez kwoty ma wartość typową dla anulowanych zamówień danego SKU lub kategorii.
+
+
+## Kody pocztowe i stany
+
+Zlokalizowane zostaną wartości NA
 ```{r}
 dane_clean1 |>
   summarise(across(everything(), ~ sum(is.na(.x))))
 ```
 
-### Wartości NA znajdują się w ship.postal.code. W tabeli również jest przesunięcie danych i często zdarza się, że zamiast kodu pocztowego wpisana jest miejscowość, a kod pocztowy przeniesiony do kolumny ship.country
+ Wartości NA znajdują się w ship.postal.code. W tabeli również jest przesunięcie danych i często zdarza się, że zamiast kodu pocztowego wpisana jest miejscowość, a kod pocztowy przeniesiony do kolumny ship.country
 
 ```{r}
 dane_clean1 |>
   filter(!grepl("[0-9]+", as.character(ship.postal.code)))
 ```
 
-### Wartości z miejscowościami często zostały przesunięte w lewo lub prawo, przez co kody pocztowe rozjeżdzają się. Stworzona zostanie nowa kolumna z wartościami liczbowymi z kilku kolumn w pobliżu kolumny ship.postal.code.
+ Wartości z miejscowościami często zostały przesunięte w lewo lub prawo, przez co kody pocztowe rozjeżdżają się. Stworzona zostanie nowa kolumna z wartościami liczbowymi z kilku kolumn w pobliżu kolumny ship.postal.code.
 
 ```{r}
 dane_clean1 <- dane_clean1 |> 
@@ -124,7 +203,7 @@ dane_clean1 |>
     filter(!grepl("[0-9]+", as.character(postal_code)))
 ```
 
-### Pozostałe wartości NA znajdują w wierszach, gdzie nie ma żadnych danych o miejscu. Kody pocztowe zostaną jeszcze ujendolicone do formatu bez cyfr po kropce.
+Pozostałe wartości NA znajdują się w wierszach, gdzie nie ma żadnych danych o miejscu. Kody pocztowe zostaną jeszcze ujednolicone do formatu bez cyfr po kropce.
 
 ```{r}
 dane_clean1 |>
@@ -134,7 +213,7 @@ dane_clean1 |>
 dane_clean1 <- dane_clean1 |>
   mutate(postal_code_clean = as.integer(postal_code))
 ```
-### Kolejnym krokiem będzie uporządkowanie nazw miast i stanów.
+ Kolejnym krokiem będzie uporządkowanie nazw miast i stanów.
 
 ```{r}
 dane_clean1 <- dane_clean1 |>
@@ -151,7 +230,7 @@ dane_clean1 |>
   count(Status, sort = TRUE)
 ```
 
-### Miasta mamy uporządkowane wraz ze stanami. Zobaczmy na literówki.
+ Miasta mamy uporządkowane wraz ze stanami. Zobaczmy na literówki.
 
 ```{r}
 dane_clean1 |> count(state_clean)
@@ -179,18 +258,20 @@ dane_clean1 <- dane_clean1 |>
   mutate(
     state_clean = case_when(
       is.na(state_clean) ~ NA_character_,
-      state_clean %in% c("AR", "APO", "NL", "PB", "RJ") ~ NA_character_,   
+      state_clean %in% c("AR", "APO", "NL") ~ NA_character_,  
+      state_clean == "PB" ~ "PUNJAB",
       state_clean == "ORISSA" ~ "ODISHA", 
-      state_clean == "CHANDIGARH" ~ "CHHATTISGARH", 
       state_clean == "PONDICHERRY" ~ "PUDUCHERRY", 
       state_clean == "PUNJAB/MOHALI/ZIRAKPUR" ~ "PUNJAB", 
-      state_clean %in% c("RAJSHTHAN", "RAJSTHAN") ~ "RAJASTHAN", 
+      state_clean %in% c("RAJSHTHAN", "RAJSTHAN", "RJ") ~ "RAJASTHAN", 
       TRUE ~ state_clean
     )
   ) #poprawki w literówkach w stanach.
 ```
 
-## Miast jest bardzo dużo i ciężko będzie uporządkować je wszystkie ręcznie. Sprawdzone będą te z podejrzanymi nazwami, tzn takimi, w których nie ma jedynie wielkich liter oraz/lub występują cyfry.
+## Nazwy miast
+
+Miast jest bardzo dużo i ciężko będzie uporządkować je wszystkie ręcznie. Sprawdzone będą te z podejrzanymi nazwami, tzn takimi, w których nie ma jedynie wielkich liter oraz/lub występują cyfry.
 
 ```{r}
 # Indeksy i podgląd pierwszych podejrzanych wartości w city_clean
@@ -203,7 +284,7 @@ length(idx_podejrzane)
 dane_clean1 |>
   slice(idx_podejrzane) |>
   count(ship.city, sort = TRUE) |>
-  print(n = 500) #986 podejrzanych nazw
+  print(n = 50) #986 podejrzanych nazw
 ```
 
 ```{r}
@@ -231,7 +312,7 @@ city_map <- c(
   "NEW TOWN - KOLKATA" = "KOLKATA",
   "NEW TOWN/ KOLKATA" = "KOLKATA",
   "RAJARHAT NEW TOWN ACTION AREA 3" = "KOLKATA",
-  "KOLKATA SOUTH 24 PARAGANA" = "NORTH 24 PARGANAS",
+  "KOLKATA SOUTH 24 PARAGANA" = "SOUTH 24 PARGANAS",
   ". - N 24 PARGANAS" = "NORTH 24 PARGANAS",
   "THANE - MUMBAI" = "MUMBAI",
   "THANE. MUMBRA" = "THANE",
@@ -333,14 +414,14 @@ length(idx_podejrzane)
 dane_clean1 |>
   slice(idx_podejrzane) |>
   count(city_clean, sort = TRUE) |>
-  print(n = 500)
+  print(n = 20)
 
 dane_clean1 |>
   count(city_clean, sort = TRUE) |>
-  print(n = 30) #161 podejrzanych (poprawa o ok 83%)
+  print(n = 20) #161 podejrzanych (poprawa o ok 83%)
 ```
 
-### Liczba podejrzanych nazw miast jest znacznie mniejsza. Poprawione zostaną pozostałe literówki.
+ Liczba podejrzanych nazw miast jest znacznie mniejsza. Poprawione zostaną pozostałe literówki.
 
 ```{r}
 dane_clean1 <- dane_clean1 |>
@@ -360,14 +441,16 @@ length(idx_podejrzane)
 dane_clean1 |>
   slice(idx_podejrzane) |>
   count(city_clean, sort = TRUE) |>
-  print(n = 500)
+  print(n = 20)
 
 dane_clean1 |>
   count(city_clean, sort = TRUE) |>
-  print(n = 30)
+  print(n = 20)
 ```
 
-## Kolejnym problemem jest rozrzut informacji z promotion.ids na kolumny B2B i fulfilled.by. Wynika to najprawdopodobniej z tego, że dane należące klasycznie do promotion.ids były oddzielone przecinkami (bo było ich kilka jednocześnie), a przez separację zostały wyrzucone do pozostałych kolumn. 
+## Promocje, B2B i realizacja
+
+Kolejnym problemem jest rozrzut informacji z promotion.ids na kolumny B2B i fulfilled.by. Wynika to najprawdopodobniej z tego, że dane należące klasycznie do promotion.ids były oddzielone przecinkami (bo było ich kilka jednocześnie), a przez separację zostały wyrzucone do pozostałych kolumn. 
 
 ```{r}
 dane_clean1 |>
@@ -404,14 +487,14 @@ dane_clean1 <- dane_clean1 |>
   ) 
 ```
 
-### Pozostaje posprzątać w B2B i fulfilled.by.
+ Pozostaje posprzątać w B2B i fulfilled.by.
 
 ```{r}
 dane_clean1 |>
   filter(nchar(as.character(fulfilled.by)) <30) |> count(fulfilled.by)
 ```
 
-### Znaleziono tutaj brakujące wartośći False oraz True z B2B oraz kupony z promotion.ids. Zostaną one uwzględnione w dalszym sprzątaniu danych.
+ Znaleziono tutaj brakujące wartości False oraz True z B2B oraz kupony z promotion.ids. Zostaną one uwzględnione w dalszym sprzątaniu danych.
 
 ```{r}
 dane_clean1 <- dane_clean1 |>
@@ -437,7 +520,9 @@ dane_clean1 <- dane_clean1 |>
   )
 ```
 
-### Na koniec pozostaje uporządkowanie danych o przesyłkach. Widać, że w kolumnie ze statusem kuriera występują puste pola. 
+## Statusy kuriera
+
+ Na koniec pozostaje uporządkowanie danych o przesyłkach. Widać, że w kolumnie ze statusem kuriera występują puste pola. 
 
 ```{r}
 dane_clean1 |> count(Status) #Wszystko ok, ładnie opisane.
@@ -461,13 +546,13 @@ dane_clean1 <- dane_clean1 |>
 dane_clean1 |> filter(Courier.Status == "Cancelled") |> select(Status, Courier.Status) #Nieodebranie paczki przez kuriera będzie generowało straty dla firmy.
 ```
 
-### Dane zostały uporządkowane. Dokonana zostanie ich analiza.
+ Dane zostały uporządkowane. Dokonana zostanie ich analiza.
 
-# Analiza uporządkowanych danych
+# Analiza
 
-## Jaki wpływ na zamówienia mają promocje i kupony?
+## Czy dane o promocjach pozwalają ocenić wpływ na status zamówienia?
 
-### Na początek zbadana zostanie zależność statusów zamówień oraz liczby dyskontów. 
+ Na początek zbadana zostanie zależność statusów zamówień oraz liczby dyskontów. 
 
 ```{r}
 dane_clean1 |> count(Status)
@@ -508,7 +593,26 @@ dane_wykres |> ggplot(aes(x = n_dyskontow, fill = status_grp)) +
   theme_minimal()
 ```
 
-### Największy udział anulowania zamówień występuje w grupie z 0 dyskontami (ok. 1/3 całości). W przypadku jednego dyskontu, prawie 100% jest In transit. Są to zamówienia główne z Amazonu, zamiast prywatnych sprzedawców (Merchant). W przypadku 2 i 3 dyskontów dominuje Delivered, a zwrotów jest kilka % - co odnosi się do sprzedawców prywatnych. Sama różnica między sprzedawcami zostanie rozwinięta w następnym przykładzie.
+```{r}
+dane_wykres |>
+  count(n_dyskontow, Fulfilment) |>
+  group_by(n_dyskontow) |>
+  mutate(udzial = n / sum(n))
+
+dane_wykres |>
+  filter(status_grp == "Cancelled") |>
+  count(n_dyskontow) |>
+  mutate(udzial = n / sum(n))
+
+dane_wykres |>
+  filter(Fulfilment == "Merchant", n_dyskontow == 0) |>
+  count(status_grp) |>
+  mutate(udzial = n / sum(n))
+```
+
+ Największy udział anulowań wśród zamówień występuje w grupie z 0 dyskontami (ok. 1/3 z tej grupy) przy praktycznie zerowym odsetku w grupach z 1-3 zniżkami. Zarazem ok. 98,4% anulowanych zamówień znajduje się w grupie bez dyskontów, a wśród zamówień Merchanta bez dyskontu anulowań jest ok. 99%. Być może anulowane zamówienia nie mają zapisanych promocji, dlatego nie jest to jeszcze dowód, że dyskonty wpływają na anulowania. 
+
+ W przypadku jednego dyskontu, prawie wszystkie zamówienia mają status In transit oraz są one w 99% realizowane przez Amazon, zamiast zewnętrznych sprzedawców (Merchant). W przypadku 2 i 3 dyskontów dominuje Delivered, a zwrotów jest kilka % - tutaj wszystkie zamówienia są realizowane u zewnętrznych sprzedawców. Liczba dyskontów w dużej mierze koduje kanał realizacji. Sama różnica między sprzedawcami zostanie rozwinięta w następnym przykładzie. 
 
 ```{r}
 tab <- table(dane_wykres$n_dyskontow, dane_wykres$status_grp)
@@ -540,7 +644,7 @@ ggplot(res_df, aes(x = factor(n_dyskontow), y = status_grp, fill = std_res)) +
   theme_minimal()
 ```
 
-### Mapa reszt standaryzowanych z testu chi-kwadrat potwierdza bardzo silne odstępstwa od niezależności między liczbą dyskontów a grupą statusów. Największe dodatnie odchylenia występują w najwyższej kategorii dyskontów (m.in. dla Delivered oraz Returned / Returning, przy silnie ujemnej reszcie dla In transit), podczas gdy w niższych kategoriach dominuje nadreprezentacja In transit i niedobór Delivered. Wyniki te należy jednak interpretować ostrożnie — prawdopodobnie odzwierciedlają one różnice w kanałach realizacji i raportowaniu (Amazon vs Merchant), a nie sam efekt liczby kuponów.
+ Mapa reszt standaryzowanych z testu chi-kwadrat potwierdza bardzo silne odstępstwa od niezależności między liczbą dyskontów a grupą statusów. Największe dodatnie odchylenia występują w najwyższej kategorii dyskontów (m.in. dla Delivered oraz Returned / Returning, przy silnie ujemnej reszcie dla In transit), podczas gdy w niższych kategoriach dominuje nadreprezentacja In transit i niedobór Delivered. Wyniki te należy jednak interpretować ostrożnie — prawdopodobnie odzwierciedlają one różnice w kanałach realizacji i raportowaniu (Amazon vs Merchant), a nie sam efekt liczby kuponów.
 
 ## Ile jest zamówień w zależności od liczby dyskontów? 
 
@@ -558,65 +662,86 @@ dane_wykres |>
   theme_minimal()
 ```
 
-### Najwięcej zamówień jest przy 0 lub 1 dyskoncie. Warto odnotować, że nie  uwzględniając zamówień anulowanych (Cancelled), liczba zrealizowanych zamówień dla 0 i 3 dyskontów się prawie wyrównuje, a dla 0 nie jest również uwzględniana liczba zamówień zwróconych (Returned / Returning). Dla 2 dyskontów zamówień jest bardzo mało, zasadniczy margines na tle pozostałych słupków.
+ Najwięcej zamówień jest przy 0 lub 1 dyskoncie. Warto odnotować, że nie uwzględniając zamówień anulowanych (Cancelled), liczba zrealizowanych zamówień dla 0 i 3 dyskontów się prawie wyrównuje, a dla 0 nie jest również uwzględniana liczba zamówień zwróconych (Returned / Returning). Dla 2 dyskontów zamówień jest bardzo mało, zasadniczy margines na tle pozostałych słupków.
 
 ## Która forma wysyłek generuje najwięcej anulowań i ile na tym jest straty? 
 
 ```{r}
 dane_wykres |> 
   ggplot(aes(x = Fulfilment, fill = status_grp)) +
-  geom_bar(position = "fill") +
-  scale_y_continuous(labels = percent_format()) +
+  geom_bar(position = "stack") +
+  scale_y_continuous(labels = comma) +
   labs(title = "Status zamówienia w zależności od rodzaju wysyłki",
        x = "Rodzaj wysyłki",
-       y = "Status zamówienia",
+       y = "Liczba zamówień",
        fill = "Grupa zamówień"
        ) +
          theme_minimal()
 
-#Więcej anulowań i zwrotów jest przy wysyłkach przez sprzedawcę. Zbadana zostanie ilość strat.
+dane_wykres |>
+  group_by(Fulfilment) |>
+  summarise(zamowien = n(),
+            pct_anulowan = mean(status_grp == "Cancelled"))
+
+#Większy odsetek anulowań jest przy wysyłkach zewnętrznych sprzedawców, jednak Amazon realizuje znacznie więcej wysyłek. Zbadana zostanie ilość strat.
 ```
 
-### Na raporcie uderza fakt, że zdecydowana większość (ok. 80%) zamówień w Amazon jest In transit, a statusy Delivered oraz Returned nie występują. Wynika to prawdopodobnie z różnic w raportowaniu statusów przez system Amazon względem sprzedawów zewnętrznych (Merchant), którzy aktualizują pełną ścieżkę dostawy. Z tego powodu nie można wnioskować, że wysyłki Amazon nie generują zwrotów, a jedynie porównywać odsetek anulowań.
+ Na raporcie uderza fakt, że zdecydowana większość (ok. 80%) zamówień w Amazon jest In transit, a statusy Delivered oraz Returned nie występują. Wynika to prawdopodobnie z różnic w raportowaniu statusów przez system Amazon względem sprzedawców zewnętrznych (Merchant), którzy aktualizują pełną ścieżkę dostawy. Z tego powodu nie można wnioskować, że wysyłki Amazon nie generują zwrotów, a jedynie porównywać odsetek anulowań.
   
+  
+```{r} 
+# Ile anulowanych zamówień nie ma zapisanych kwot (wpływa na wiarygodność strat)
+dane_clean1 |>
+  filter(Status == "Cancelled") |>
+  summarise(n = n(),
+            bez_kwoty = sum(is.na(Amount)),
+            qty_zero = sum(Qty == 0, na.rm = TRUE)) |>
+  mutate(ile_bez = scales::percent(bez_kwoty / n, accuracy = 0.1))
+```
+
+ Ok. 41% anulowanych zamówień nie ma zapisanej kwoty, dlatego ich wartość oszacowano medianą anulowanych zamówień (opis metody w sekcji o imputacji).
 
 ```{r}
 dane_wykres |>
   filter(status_grp %in% c("Returned / Returning", "Cancelled")) |>
-  mutate(amount_num = suppressWarnings(as.numeric(Amount))) |>
   group_by(Fulfilment, status_grp) |>
-  summarise(strata_suma = sum(amount_num, na.rm = TRUE), .groups = "drop") |>
+  summarise(strata_suma = sum(Amount_potential, na.rm = TRUE), .groups = "drop") |>
   ggplot(aes(x = Fulfilment, y = strata_suma, fill = status_grp)) +
   geom_col(position = "dodge") + 
   scale_y_continuous(labels = comma) +
   labs(
     title = "Szacowana strata wg kanału wysyłki i statusu",
     x = "Kanał wysyłki",
-    y = "Suma kwoty zamówień",
+    y = "Suma kwoty zamówień (INR)",
     fill = "Status"
   ) +
   theme_minimal()
 
-# Straty liczone są z kolumny Amount, gdyż to w niej widnieją kwoty za zamówienia.
+# Straty liczone są z kolumny Amount_potential, gdyż to w niej widnieją kwoty za zamówienia z uwzględnieniem wartości brakujących (dla anulowanych zamówień, liczone medianą).
 ```
-### W przypadku wysyłki przez Amazon suma strat za anulowane zamówienia wyniosła ok. 3,7 mln rupii indyjskich (INR). Dla zewnętrznych sprzedawców strata za anulowane zamówienia wyniosła ok 3,2 mln INR, ale dochodzi również strata za zwroty, wynosząca mniej więcej 1,4 mln INR. Choć udział anulowań jest nieco wyższy po stronie Amazon, zewnętrzni sprzedawcy, uwzględniając zwroty, generują straty wynoszące ok. 4,6 mln INR. Na tę różnicę na korzyść Amazonu na pewno uwzględnia się różnica w raportowaniu statusów.
+ W przypadku wysyłki przez Amazon suma strat za anulowane zamówienia wyniosła ok. 7,4 mln rupii indyjskich (INR). Dla zewnętrznych sprzedawców strata za anulowane zamówienia wyniosła ok. 4,3 mln INR, do czego dochodzi strata za zwroty, wynosząca mniej więcej 1,4 mln INR, co daje łącznie ok. 5,7 mln INR. Po uzupełnieniu brakujących kwot anulowanych zamówień (medianą kwot anulowanych zamówień danego SKU lub kategorii) w wartościach bezwzględnych większą stratę generuje zatem Amazon. Wynika to w dużej mierze ze skali, ponieważ Amazon realizuje znacznie więcej zamówień niż zewnętrzni sprzedawcy, więc sama suma nie pozwala jeszcze ocenić, który kanał jest mniej efektywny. Warto również pamiętać, że dla Amazonu nie uwzględniono zwrotów (statusy Returned nie występują w jego danych), więc jego rzeczywista strata może być wyższa. Wynik należy interpretować ostrożnie także dlatego, że część wartości anulowanych zamówień została oszacowana, a nie odczytana z danych. Poniżej strata odniesiona do wartości wszystkich zamówień danego kanału:
+
+```{r}
+dane_wykres |>
+  group_by(Fulfilment) |>
+  summarise(
+    wartosc_zamowien   = sum(Amount_potential, na.rm = TRUE),
+    strata_anulowania  = sum(Amount_potential[status_grp == "Cancelled"], na.rm = TRUE),
+    strata_zwroty      = sum(Amount_potential[status_grp == "Returned / Returning"], na.rm = TRUE),
+    pct_strata_anul    = strata_anulowania / wartosc_zamowien,
+    pct_strata_razem   = (strata_anulowania + strata_zwroty) / wartosc_zamowien,
+    .groups = "drop"
+  ) |>
+  mutate(across(starts_with("pct_"), ~ scales::percent(.x, accuracy = 0.1)))
+```
+
+ Względem wartości zamówień większe straty mają zewnętrzni sprzedawcy - anulowania to ok. 16,5% wartości ich zamówień wobec ok. 12,4% u Amazona, a po doliczeniu zwrotów udział rośnie do ok. 21,9%. Wynik Amazona jest dolnym ograniczeniem, bo w jego danych nie ma zwrotów, więc rzeczywista różnica może być mniejsza.
 
 ## Które stany odpowiadają za 80% przychodu (analiza Pareto)? 
 
 ```{r}
-dane_wykres |> 
-  filter(!is.na(city_clean)) |>
-  add_count(city_clean, name = "n_miasta") |>
-  mutate(city_clean = case_when(
-    n_miasta>15 ~ city_clean,
-    n_miasta<=15 ~ "MISCELLANEOUS",
-    TRUE ~ NA_character_
-  )) |> count(city_clean)
-```
-
-```{r}
 stany_pareto <- dane_wykres |> 
-  mutate(amount_num = suppressWarnings(as.numeric(amount_clean))) |>
+  mutate(amount_num = suppressWarnings(as.numeric(Amount_imputed))) |>
   group_by(state_clean) |>
   summarise(laczna_kwota = sum(amount_num, na.rm = TRUE)) |>
   arrange(desc(laczna_kwota)) |>
@@ -641,9 +766,11 @@ tabela_pareto <- stany_pareto |>
 knitr::kable(tabela_pareto, format = "markdown")
 ```
 
-### 11 stanów stanowi ponad 80% łącznej wartości sprzedaży, co może pomóc dostosować usługi i zoptymalizować logistykę wraz z marketingiem do tych rejonów (np. dostosowanie odpowiedniego budżetu na reklamy w tych stanach lub planowanie magazynów). 
+ 11 stanów stanowi ponad 80% łącznej wartości sprzedaży, co może pomóc dostosować usługi i zoptymalizować logistykę wraz z marketingiem do tych rejonów (np. dostosowanie odpowiedniego budżetu na reklamy w tych stanach lub planowanie magazynów). 
 
 ## Czy w pozostałych stanach częściej dochodzi do problemów z dostawą?
+
+
 
 ```{r}
 dostawy_stany <- dane_wykres |>
@@ -654,6 +781,7 @@ dostawy_stany <- dane_wykres |>
     anulowania = Cancelled + `Delivery Cancelled`,
     razem = rowSums(across(where(is.numeric))) - anulowania
   ) |>
+    filter(razem >= 30) |>
   mutate(pct_anulowan = anulowania / razem) |>
   left_join(stany_pareto |> select(state_clean, segment_80), by = "state_clean") |>
   arrange(desc(pct_anulowan)) |>
@@ -673,4 +801,23 @@ dostawy_stany |>
 
 ```
 
-### Na najgorsze 21 stanów pod względem odsetka anulowanych zamówień, zaledwie 4 jest z top 80% generujących łączną wartość zamówień. Warto jednak zwrócić uwagę na fakt, że wiele z "pozostałych" stanów ma zaledwie kilka zamówień, szczególnie LAKSHADWEEP ma 4 zamówienia, z czego jedno anulowane, co przekłada się na rekordowe spośród wszystkich 25%. Sam sumaryczny odsetek anulowań zarówno spośród top 80% stanów jak i pozostałych wynosi ok. 14-15%, z niewiele gorszym wynikiem dla rzadszych stanów. Można zatem stwierdzić, że odsetek anulowań nie różni się znacząco w kraju.
+Na najgorsze 20 stanów (przefiltrowanych po łącznej liczbie zamówień wynoszącej co najmniej 30) pod względem odsetka anulowanych zamówień, zaledwie 4 jest z top 80% generujących łączną wartość zamówień. Wiele z "pozostałych" stanów ma zaledwie kilka zamówień, szczególnie LAKSHADWEEP ma 4 zamówienia, z czego jedno anulowane, co przekłada się na rekordowe spośród wszystkich 25%, dlatego nie uwzględniamy go do analizy. Sam sumaryczny odsetek anulowań zarówno spośród top 80% stanów jak i pozostałych wynosi ok. 14-15%, z niewiele gorszym wynikiem dla rzadszych stanów. Można zatem stwierdzić, że odsetek anulowań nie różni się znacząco w kraju.
+
+# Podsumowanie
+
+- **Kanały realizacji:** względem wartości zamówień większe straty mają zewnętrzni sprzedawcy (Merchant). Anulowania to ok. 16,5% wartości ich zamówień wobec ok. 12,4% u Amazona, a po doliczeniu zwrotów ok. 21,9%. W liczbach bezwzględnych więcej traci Amazon (ok. 7,35 mln INR wobec ok. 5,68 mln INR), ale realizuje ponad dwukrotnie większą wartość zamówień (ok. 59,2 mln INR wobec ok. 25,9 mln INR). Wynik Amazona jest dolnym ograniczeniem, bo w jego danych nie ma zwrotów.
+- **Jakość danych o stratach:** ok. 41% anulowanych zamówień nie miało zapisanej kwoty, więc ich wartość oszacowano medianą anulowanych zamówień (SKU, kategoria lub ogół).
+- **Koncentracja sprzedaży:** 11 stanów odpowiada za ponad 80% wartości sprzedaży.
+- **Anulowania w kraju:** odsetek anulowań jest zbliżony w całym kraju (ok. 14-15%), także w stanach spoza top 80%, więc problem nie ma charakteru regionalnego.
+- **Promocje:** liczba dyskontów w dużej mierze koduje kanał realizacji (Amazon vs Merchant), więc na podstawie tych danych nie da się ocenić wpływu promocji na anulowania.
+
+## Rekomendacje
+
+1. Zbadać przyczyny anulowań u zewnętrznych sprzedawców, bo tam udział straty w wartości zamówień jest najwyższy.
+2. Pozyskać pełne dane o zwrotach Amazona, żeby uczciwie porównać kanały.
+3. Skoncentrować logistykę i marketing na 11 stanach z top 80% sprzedaży.
+4. Uzupełniać kwoty anulowanych zamówień u źródła, bo 41% braków ogranicza wiarygodność szacunków strat.
+
+## Ograniczenia danych
+
+Różnice w raportowaniu statusów między Amazonem a Merchantami (brak zwrotów i dostaw w danych Amazona), przesunięte kolumny w surowym pliku oraz szacowane kwoty anulowanych zamówień.
