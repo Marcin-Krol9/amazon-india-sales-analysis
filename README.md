@@ -19,6 +19,24 @@ Dane: raport sprzedaży Amazon India z Kaggle (ok. 128 tys. zamówień). Pytania
 - **Straty:** Amazon ok. 3,7 mln INR (anulowania); zewnętrzni sprzedawcy ok. 3,2 mln INR (anulowania) + ok. 1,4 mln INR (zwroty), łącznie ok. 4,6 mln INR.
 - **Geografia:** 11 stanów generuje ponad 80% wartości sprzedaży (analiza Pareto).
 - **Dostawy:** odsetek anulowań jest zbliżony w stanach z top 80% i w pozostałych (ok. 14–15%), czyli nie różni się znacząco w skali kraju.
+- 
+## Stany odpowiadające za 80% przychodu (analiza Pareto)
+
+|Stan           |Suma zamówień (INR) |Udział |Skumulowany |
+|:--------------|:-------------------|:------|:-----------|
+|MAHARASHTRA    |12 224 770          |17.1%  |17.1%       |
+|KARNATAKA      |9 649 981           |13.5%  |30.5%       |
+|TELANGANA      |6 290 128           |8.8%   |39.3%       |
+|UTTAR PRADESH  |6 186 656           |8.6%   |47.9%       |
+|TAMIL NADU     |5 954 349           |8.3%   |56.2%       |
+|DELHI          |4 007 579           |5.6%   |61.8%       |
+|KERALA         |3 376 968           |4.7%   |66.5%       |
+|WEST BENGAL    |3 207 213           |4.5%   |71.0%       |
+|ANDHRA PRADESH |2 882 206           |4.0%   |75.0%       |
+|HARYANA        |2 654 274           |3.7%   |78.7%       |
+|GUJARAT        |2 486 393           |3.5%   |82.2%       |
+
+Maharashtra i Karnataka razem odpowiadają za ponad 30% wartości zamówień, a pierwsza piątka stanów za ponad połowę (56,2%).
 
 ## Czyszczenie danych
 
@@ -30,7 +48,6 @@ Dane: raport sprzedaży Amazon India z Kaggle (ok. 128 tys. zamówień). Pytania
 
 ![Statusy zamówień a liczba dyskontów](images/statusy_dyskonty.png)
 ![Straty według kanału wysyłki](images/straty_wysylka.png)
-![Analiza Pareto stanów](images/pareto_stany.png)
 
 ## Zawartość repozytorium
 
