@@ -623,8 +623,22 @@ stany_pareto <- dane_wykres |>
   mutate(udzial = laczna_kwota/sum(laczna_kwota),
   cum_pct = cumsum(udzial),
   segment_80 = if_else(lag(cum_pct, default = 0) <= 0.80, "Top 80%", "Pozostałe"))
+
 # Stany zostały uszeregowane w kolejności od największego udziału w całkowitej liczbie wydanych kwot. 
 stany_pareto |> filter(segment_80 == "Top 80%")
+```
+
+```{r}
+tabela_pareto <- stany_pareto |>
+  filter(segment_80 == "Top 80%") |>
+  transmute(
+    Stan = state_clean,
+    `Suma zamówień (INR)` = format(round(laczna_kwota), big.mark = " "),
+    `Udział` = scales::percent(udzial, accuracy = 0.1),
+    `Skumulowany` = scales::percent(cum_pct, accuracy = 0.1)
+  )
+
+knitr::kable(tabela_pareto, format = "markdown")
 ```
 
 ### 11 stanów stanowi ponad 80% łącznej wartości sprzedaży, co może pomóc dostosować usługi i zoptymalizować logistykę wraz z marketingiem do tych rejonów (np. dostosowanie odpowiedniego budżetu na reklamy w tych stanach lub planowanie magazynów). 
