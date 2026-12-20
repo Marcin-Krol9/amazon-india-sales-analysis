@@ -11,14 +11,14 @@ output:
 ---
 
 ```{r}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, echo = TRUE)
+```
+
+```{r}
 library(tidyverse)
 library(stringi)
 library(ggplot2)
 library(scales)
-```
-
-```{r}
-knitr::opts_chunk$set(message = FALSE, warning = FALSE, echo = TRUE)
 ```
 
 # Czyszczenie danych 
@@ -610,7 +610,7 @@ dane_wykres |>
   mutate(udzial = n / sum(n))
 ```
 
- Największy udział anulowań wśród zamówień występuje w grupie z 0 dyskontami (ok. 1/3 z tej grupy) przy praktycznie zerowym odsetku w grupach z 1-3 zniżkami. Zarazem ok. 98,4% anulowanych zamówień znajduje się w grupie bez dyskontów, a wśród zamówień Merchanta bez dyskontu anulowań jest ok. 99%. Być może anulowane zamówienia nie mają zapisanych promocji, dlatego nie jest to jeszcze dowód, że dyskonty wpływają na anulowania. 
+ Największy udział anulowań wśród zamówień występuje w grupie z 0 dyskontami (ok. 1/3 z tej grupy) przy praktycznie zerowym odsetku w grupach z 1-3 dyskontami. Zarazem ok. 98,4% anulowanych zamówień znajduje się w grupie bez dyskontów, a wśród zamówień Merchanta bez dyskontu anulowań jest ok. 99%. Być może anulowane zamówienia nie mają zapisanych promocji, dlatego nie jest to jeszcze dowód, że dyskonty wpływają na anulowania. 
 
  W przypadku jednego dyskontu, prawie wszystkie zamówienia mają status In transit oraz są one w 99% realizowane przez Amazon, zamiast zewnętrznych sprzedawców (Merchant). W przypadku 2 i 3 dyskontów dominuje Delivered, a zwrotów jest kilka % - tutaj wszystkie zamówienia są realizowane u zewnętrznych sprzedawców. Liczba dyskontów w dużej mierze koduje kanał realizacji. Sama różnica między sprzedawcami zostanie rozwinięta w następnym przykładzie. 
 
@@ -623,8 +623,9 @@ n_obs <- sum(tab)
 k_min <- min(nrow(tab), ncol(tab)) - 1
 cramers_v <- sqrt(chi$statistic / (n_obs * k_min))
 
+#Przy 128 tys. wierszy test chi kwadrat wyjdzie istotny niemal zawsze, test V Cramera liczy siłę związku od 0 do 1
 chi$p.value
-cramers_v
+cramers_v #Wartość wynosi 0,62 - związek jest silny - wynika zapewne głównie z kanału realizacji i sposobu zapisu promocji
 
 res_df <- as.data.frame(chi$stdres, responseName = "std_res") |>
   rename(n_dyskontow = Var1, status_grp = Var2)
@@ -662,7 +663,7 @@ dane_wykres |>
   theme_minimal()
 ```
 
- Najwięcej zamówień jest przy 0 lub 1 dyskoncie. Warto odnotować, że nie uwzględniając zamówień anulowanych (Cancelled), liczba zrealizowanych zamówień dla 0 i 3 dyskontów się prawie wyrównuje, a dla 0 nie jest również uwzględniana liczba zamówień zwróconych (Returned / Returning). Dla 2 dyskontów zamówień jest bardzo mało, zasadniczy margines na tle pozostałych słupków.
+ Najwięcej zamówień jest przy 0 lub 1 dyskoncie, a przy 2 jest ich bardzo mało. Statusy dostawy są raportowane różnie w obu kanałach.
 
 ## Która forma wysyłek generuje najwięcej anulowań i ile na tym jest straty? 
 
@@ -683,14 +684,16 @@ dane_wykres |>
   summarise(zamowien = n(),
             pct_anulowan = mean(status_grp == "Cancelled"))
 
-#Większy odsetek anulowań jest przy wysyłkach zewnętrznych sprzedawców, jednak Amazon realizuje znacznie więcej wysyłek. Zbadana zostanie ilość strat.
+#Większy odsetek anulowań jest przy wysyłkach zewnętrznych sprzedawców, jednak Amazon realizuje znacznie więcej wysyłek. Zbadana zostanie wartość anulowanych zamówień.
 ```
 
- Na raporcie uderza fakt, że zdecydowana większość (ok. 80%) zamówień w Amazon jest In transit, a statusy Delivered oraz Returned nie występują. Wynika to prawdopodobnie z różnic w raportowaniu statusów przez system Amazon względem sprzedawców zewnętrznych (Merchant), którzy aktualizują pełną ścieżkę dostawy. Z tego powodu nie można wnioskować, że wysyłki Amazon nie generują zwrotów, a jedynie porównywać odsetek anulowań.
+Na raporcie uderza fakt, że zdecydowana większość (ok. 80%) zamówień w Amazon jest In transit, a statusy Delivered oraz Returned nie występują. Wynika to prawdopodobnie z różnic w raportowaniu statusów przez system Amazon względem sprzedawców zewnętrznych (Merchant), którzy aktualizują pełną ścieżkę dostawy. Z tego powodu nie można wnioskować, że wysyłki Amazon nie generują zwrotów, a jedynie porównywać odsetek anulowań.
+
+Anulowania stanowią około 12,8% zamówień realizowanych przez Amazon oraz ok. 17,5% realizowanych przez Merchant. Tylko one są porównywalne w obu kanałach, gdyż zwroty dotyczą wyłącznie Merchanta i nie są porównywalne z Amazonem.
   
   
 ```{r} 
-# Ile anulowanych zamówień nie ma zapisanych kwot (wpływa na wiarygodność strat)
+# Ile anulowanych zamówień nie ma zapisanych kwot
 dane_clean1 |>
   filter(Status == "Cancelled") |>
   summarise(n = n(),
@@ -719,7 +722,7 @@ dane_wykres |>
 
 # Straty liczone są z kolumny Amount_potential, gdyż to w niej widnieją kwoty za zamówienia z uwzględnieniem wartości brakujących (dla anulowanych zamówień, liczone medianą).
 ```
- W przypadku wysyłki przez Amazon suma strat za anulowane zamówienia wyniosła ok. 7,4 mln rupii indyjskich (INR). Dla zewnętrznych sprzedawców strata za anulowane zamówienia wyniosła ok. 4,3 mln INR, do czego dochodzi strata za zwroty, wynosząca mniej więcej 1,4 mln INR, co daje łącznie ok. 5,7 mln INR. Po uzupełnieniu brakujących kwot anulowanych zamówień (medianą kwot anulowanych zamówień danego SKU lub kategorii) w wartościach bezwzględnych większą stratę generuje zatem Amazon. Wynika to w dużej mierze ze skali, ponieważ Amazon realizuje znacznie więcej zamówień niż zewnętrzni sprzedawcy, więc sama suma nie pozwala jeszcze ocenić, który kanał jest mniej efektywny. Warto również pamiętać, że dla Amazonu nie uwzględniono zwrotów (statusy Returned nie występują w jego danych), więc jego rzeczywista strata może być wyższa. Wynik należy interpretować ostrożnie także dlatego, że część wartości anulowanych zamówień została oszacowana, a nie odczytana z danych. Poniżej strata odniesiona do wartości wszystkich zamówień danego kanału:
+ W przypadku wysyłki przez Amazon suma strat za anulowane zamówienia wyniosła ok. 7,35 mln rupii indyjskich (INR). Dla zewnętrznych sprzedawców strata za anulowane zamówienia wyniosła ok. 4,3 mln INR, do czego dochodzi strata za zwroty, wynosząca mniej więcej 1,4 mln INR, co daje łącznie ok. 5,7 mln INR. Po uzupełnieniu brakujących kwot anulowanych zamówień (medianą kwot anulowanych zamówień danego SKU lub kategorii) w wartościach bezwzględnych większą stratę generuje zatem Amazon. Wynika to w dużej mierze ze skali, ponieważ Amazon realizuje znacznie więcej zamówień niż zewnętrzni sprzedawcy, więc sama suma nie pozwala jeszcze ocenić, który kanał jest mniej efektywny. Warto również pamiętać, że dla Amazonu nie uwzględniono zwrotów (statusy Returned nie występują w jego danych), więc jego rzeczywista strata może być wyższa. Wynik należy interpretować ostrożnie także dlatego, że część wartości anulowanych zamówień została oszacowana, a nie odczytana z danych. Poniżej strata odniesiona do wartości wszystkich zamówień danego kanału:
 
 ```{r}
 dane_wykres |>
@@ -801,14 +804,14 @@ dostawy_stany |>
 
 ```
 
-Na najgorsze 20 stanów (przefiltrowanych po łącznej liczbie zamówień wynoszącej co najmniej 30) pod względem odsetka anulowanych zamówień, zaledwie 4 jest z top 80% generujących łączną wartość zamówień. Wiele z "pozostałych" stanów ma zaledwie kilka zamówień, szczególnie LAKSHADWEEP ma 4 zamówienia, z czego jedno anulowane, co przekłada się na rekordowe spośród wszystkich 25%, dlatego nie uwzględniamy go do analizy. Sam sumaryczny odsetek anulowań zarówno spośród top 80% stanów jak i pozostałych wynosi ok. 14-15%, z niewiele gorszym wynikiem dla rzadszych stanów. Można zatem stwierdzić, że odsetek anulowań nie różni się znacząco w kraju.
+Na najgorsze 20 stanów (przefiltrowanych po łącznej liczbie zamówień wynoszącej co najmniej 30) pod względem odsetka anulowanych zamówień, zaledwie 4 jest z top 80% generujących łączną wartość zamówień. Wiele z "pozostałych" stanów ma zaledwie kilka zamówień, szczególnie LAKSHADWEEP ma 4 zamówienia, z czego jedno anulowane, co przekłada się na rekordowy odsetek wynoszący 25% - z racji na liczbę danych nie uwzględniamy ich do analizy. Sam sumaryczny odsetek anulowań zarówno spośród top 80% stanów jak i pozostałych wynosi ok. 14-15%, z niewiele gorszym wynikiem dla rzadszych stanów. Można zatem stwierdzić, że odsetek anulowań nie różni się znacząco w kraju.
 
 # Podsumowanie
 
-- **Kanały realizacji:** względem wartości zamówień większe straty mają zewnętrzni sprzedawcy (Merchant). Anulowania to ok. 16,5% wartości ich zamówień wobec ok. 12,4% u Amazona, a po doliczeniu zwrotów ok. 21,9%. W liczbach bezwzględnych więcej traci Amazon (ok. 7,35 mln INR wobec ok. 5,68 mln INR), ale realizuje ponad dwukrotnie większą wartość zamówień (ok. 59,2 mln INR wobec ok. 25,9 mln INR). Wynik Amazona jest dolnym ograniczeniem, bo w jego danych nie ma zwrotów.
+- **Kanały realizacji:** względem wartości zamówień większe straty mają zewnętrzni sprzedawcy (Merchant). Anulowania to ok. 16,5% wartości ich zamówień wobec ok. 12,4% u Amazona, a po doliczeniu zwrotów ok. 21,9%. W liczbach bezwzględnych więcej traci Amazon (ok. 7,35 mln INR wobec ok. 4,27 mln INR; u Merchanta dochodzi ok 1,4 mln INR zwrotów), ale realizuje ponad dwukrotnie większą wartość zamówień (ok. 59,2 mln INR wobec ok. 25,9 mln INR). Wynik Amazona jest dolnym ograniczeniem, bo w jego danych nie ma zwrotów.
 - **Jakość danych o stratach:** ok. 41% anulowanych zamówień nie miało zapisanej kwoty, więc ich wartość oszacowano medianą anulowanych zamówień (SKU, kategoria lub ogół).
 - **Koncentracja sprzedaży:** 11 stanów odpowiada za ponad 80% wartości sprzedaży.
-- **Anulowania w kraju:** odsetek anulowań jest zbliżony w całym kraju (ok. 14-15%), także w stanach spoza top 80%, więc problem nie ma charakteru regionalnego.
+- **Anulowania w kraju:** odsetek anulowań jest zbliżony w całym kraju (ok. 14-15%), także w stanach spoza top 80%, więc nie widać różnic między tymi grupami.
 - **Promocje:** liczba dyskontów w dużej mierze koduje kanał realizacji (Amazon vs Merchant), więc na podstawie tych danych nie da się ocenić wpływu promocji na anulowania.
 
 ## Rekomendacje
@@ -821,3 +824,4 @@ Na najgorsze 20 stanów (przefiltrowanych po łącznej liczbie zamówień wynosz
 ## Ograniczenia danych
 
 Różnice w raportowaniu statusów między Amazonem a Merchantami (brak zwrotów i dostaw w danych Amazona), przesunięte kolumny w surowym pliku oraz szacowane kwoty anulowanych zamówień.
+
