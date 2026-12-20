@@ -19,7 +19,7 @@ Dane: raport sprzedaży Amazon India z Kaggle (ok. 128 tys. zamówień). Pytania
 - **Straty:** Amazon ok. 3,7 mln INR (anulowania); zewnętrzni sprzedawcy ok. 3,2 mln INR (anulowania) + ok. 1,4 mln INR (zwroty), łącznie ok. 4,6 mln INR.
 - **Geografia:** 11 stanów generuje ponad 80% wartości sprzedaży (analiza Pareto).
 - **Dostawy:** odsetek anulowań jest zbliżony w stanach z top 80% i w pozostałych (ok. 14–15%), czyli nie różni się znacząco w skali kraju.
-- 
+   
 ## Stany odpowiadające za 80% przychodu (analiza Pareto)
 
 |Stan           |Suma zamówień (INR) |Udział |Skumulowany |
